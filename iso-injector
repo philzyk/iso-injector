@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+#
+# iso-injector - add a kickstart file to an ESXi installer ISO without unpacking it.
+#
+# https://github.com/philzyk/iso-injector
+
+set -euo pipefail
+
+VERSION=0.1.0
+PROG=${0##*/}
+
+# ESXi reads the CD through its plain ISO 9660 names, so the path is upper case.
+KS_OPTION='ks=cdrom:/KS.CFG'
+
+usage() {
+    cat <<EOF
+Usage: $PROG [options] <esxi.iso> <ks.cfg>
+
+Add a kickstart file to an ESXi installer ISO and point the installer at it,
+so the ISO installs unattended. The ISO is not unpacked: the existing file
+data is reused and only the changed files and the directory are written.
+
+Options:
+  -o, --output FILE   write the new ISO to FILE (default: <esxi>-ks.iso)
+  -i, --in-place      change <esxi.iso> itself instead of writing a copy
+  -f, --force         replace FILE if it already exists
+  -h, --help          show this help
+  -V, --version       show the version
+EOF
+}
+
+# Messages go to the real stderr, also while a command's output is being captured.
+exec 3>&2
+say() { printf '%s: %s\n' "$PROG" "$*" >&3; }
+die() { say "error: $*"; exit 1; }
+
+iso='' ks='' out='' in_place=0 force=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o|--output)   [ $# -ge 2 ] || die "$1 needs a file name"; out=$2; shift ;;
+        --output=*)    out=${1#*=} ;;
+        -i|--in-place) in_place=1 ;;
+        -f|--force)    force=1 ;;
+        -h|--help)     usage; exit 0 ;;
+        -V|--version)  echo "$PROG $VERSION"; exit 0 ;;
+        --)            shift; break ;;
+        -?*)           die "unknown option: $1 (see --help)" ;;
+        *)             break ;;
+    esac
+    shift
+done
+[ $# -eq 2 ] || { usage >&2; exit 2; }
+iso=$1 ks=$2
+
+command -v xorriso >/dev/null 2>&1 ||
+    die "xorriso is not installed (apt install xorriso, dnf install xorriso, brew install xorriso)"
+[ -f "$iso" ] || die "no such ISO: $iso"
+[ -f "$ks" ] || die "no such kickstart file: $ks"
+[ -s "$ks" ] || die "kickstart file is empty: $ks"
+
+abspath() { printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd -P)" "$(basename "$1")"; }
+
+iso=$(abspath "$iso")
+if [ "$in_place" = 1 ]; then
+    [ -z "$out" ] || die "--in-place and --output cannot be combined"
+    [ -w "$iso" ] || die "cannot write to $iso"
+    out=$iso
+else
+    if [ -z "$out" ]; then
+        case $iso in
+            *.[iI][sS][oO]) out=${iso%.*}-ks.iso ;;
+            *)              out=$iso-ks.iso ;;
+        esac
+    fi
+    [ -d "$(dirname "$out")" ] || die "no such directory: $(dirname "$out")"
+    out=$(abspath "$out")
+    [ ! "$out" -ef "$iso" ] || die "output is the input ISO; use --in-place to change it directly"
+    [ ! -d "$out" ] || die "output is a directory: $out"
+    [ ! -e "$out" ] || [ "$force" = 1 ] || die "$out already exists (use --force to replace it)"
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/iso-injector.XXXXXX")
+part=$out.$$.part
+dirty=0 orig_size=0
+
+# Put a half-changed ISO back the way it was. In-place, xorriso only appends
+# to the file and rewrites the volume descriptors inside the first 64 KiB.
+restore() {
+    dd if="$tmp/head" of="$iso" conv=notrunc 2>/dev/null &&
+        dd if=/dev/null of="$iso" bs=1 seek="$orig_size" 2>/dev/null
+}
+
+cleanup() {
+    status=$?
+    trap - EXIT
+    if [ "$dirty" = 1 ]; then
+        if restore; then say "restored $iso to its original state"
+        else say "could not restore $iso; it may be damaged"; fi
+    fi
+    rm -f "$part"
+    rm -rf "$tmp"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+xo() { xorriso -no_rc -abort_on FAILURE -return_with SORRY 32 "$@"; }
+
+fail_xorriso() {  # message, log file
+    say "error: $1"
+    sed 's/^/    /' "$2" | tail -n 8 >&3
+    exit 1
+}
+
+# The file tree as the boot loaders see it: plain ISO 9660 names only.
+iso9660_names() {
+    xo -read_fs ecma119 -indev "stdio:$1" -find / 2>/dev/null | grep "^'/" | LC_ALL=C sort ||
+        die "cannot list the files in $1"
+}
+
+# Boot entries without their block addresses, which legitimately move.
+boot_entries() {
+    xo -indev "stdio:$1" -report_el_torito plain 2>/dev/null | awk '
+        /^El Torito boot img/ { sub(/[ \t]*[0-9]+[ \t]*$/, ""); print }
+        /^El Torito (cat path|img path|img opts)/ { print }'
+}
+
+# --- Look at the ISO ---------------------------------------------------------
+
+xo -indev "stdio:$iso" -toc -find / >"$tmp/probe" 2>"$tmp/probe.log" ||
+    fail_xorriso "$iso is not a readable ISO 9660 image" "$tmp/probe.log"
+grep "^'/" "$tmp/probe" >"$tmp/tree" || die "$iso contains no files"
+
+# The image's own spelling of a path. Rock Ridge names may be lower case.
+iso_path() { { LC_ALL=C grep -ixF -- "'$1'" "$tmp/tree" || true; } | head -n 1 | sed "s/^'//; s/'\$//"; }
+
+bios_cfg=$(iso_path /boot.cfg)
+efi_cfg=$(iso_path /efi/boot/boot.cfg)
+[ -n "$bios_cfg$efi_cfg" ] ||
+    die "not an ESXi installer ISO: no /BOOT.CFG or /EFI/BOOT/BOOT.CFG found"
+
+boot_entries "$iso" >"$tmp/boot.before" || true
+[ -s "$tmp/boot.before" ] || die "$iso has no boot record, so it is not a bootable installer"
+
+ks_path=$(iso_path /ks.cfg)
+if [ -z "$ks_path" ]; then
+    case ${bios_cfg:-$efi_cfg} in
+        *.cfg) ks_path=/ks.cfg ;;
+        *)     ks_path=/KS.CFG ;;
+    esac
+fi
+
+# --- Prepare the changed files -----------------------------------------------
+
+cp "$ks" "$tmp/ks.cfg"
+chmod 644 "$tmp/ks.cfg"
+
+maps=(-map "$tmp/ks.cfg" "$ks_path")
+checks=(-extract "$ks_path" "$tmp/check.ks")
+changed='' n=0
+for cfg in "$bios_cfg" "$efi_cfg"; do
+    [ -n "$cfg" ] || continue
+    n=$((n + 1))
+    xo -osirrox on -indev "stdio:$iso" -extract "$cfg" "$tmp/boot$n.old" >"$tmp/extract.log" 2>&1 ||
+        fail_xorriso "cannot read $cfg from the ISO" "$tmp/extract.log"
+    # Replace any ks= already in kernelopt, keep every other option and line.
+    awk -v ks="$KS_OPTION" '
+        /^kernelopt=/ {
+            cr = sub(/\r$/, "")
+            n = split(substr($0, 11), word, /[ \t]+/)
+            opts = ""
+            for (i = 1; i <= n; i++)
+                if (word[i] != "" && word[i] !~ /^ks=/) opts = opts word[i] " "
+            $0 = "kernelopt=" opts ks (cr ? "\r" : "")
+            found = 1
+        }
+        { print }
+        END { exit found ? 0 : 1 }
+    ' "$tmp/boot$n.old" >"$tmp/boot$n.new" ||
+        die "not an ESXi installer ISO: $cfg has no kernelopt= line"
+    chmod 644 "$tmp/boot$n.new"
+    maps+=(-map "$tmp/boot$n.new" "$cfg")
+    checks+=(-extract "$cfg" "$tmp/check.boot$n")
+    changed="$changed $cfg"
+done
+
+# Write the same flavour of ISO 9660 that came in, so every untouched file keeps its name.
+iso9660_names "$iso" >"$tmp/names.before"
+offers=$(sed -n 's/^ISO offers *: *//p' "$tmp/probe")
+case $offers in
+    Only_ECMA_119*)
+        flavour=(-compliance full_ascii -rockridge off) ;;
+    *)
+        flavour=(-compliance 7bit_ascii)
+        # Rock Ridge names can be longer than the 8.3 names the boot loaders see. Keep those 8.3.
+        LC_ALL=C grep -qE "[^/.']{9}|\.[^/.']{4}|\.[^/']*\." "$tmp/names.before" ||
+            flavour=(-compliance 7bit_ascii:iso_9660_level=1) ;;
+esac
+case $offers in *Joliet*) flavour+=(-joliet on) ;; esac
+
+# --- Write ---------------------------------------------------------------------
+
+say "adding $ks_path and setting $KS_OPTION in$changed"
+if [ "$in_place" = 1 ]; then
+    head -c 65536 "$iso" >"$tmp/head"
+    orig_size=$(( $(wc -c <"$iso") ))
+    dirty=1
+    target=(-dev "stdio:$iso")
+    result=$iso
+else
+    rm -f "$part"
+    # no_emul_toc: one plain session starting at block 0, like the original image.
+    target=(-indev "stdio:$iso" -outdev "stdio:$part" -compliance no_emul_toc)
+    result=$part
+fi
+xo "${target[@]}" "${flavour[@]}" -boot_image any replay "${maps[@]}" >"$tmp/write.log" 2>&1 ||
+    fail_xorriso "xorriso could not write the ISO" "$tmp/write.log"
+
+# --- Check the result before handing it over ---------------------------------
+
+iso9660_names "$result" >"$tmp/names.after"
+missing=$(LC_ALL=C comm -23 "$tmp/names.before" "$tmp/names.after")
+if [ -n "$missing" ]; then
+    say "error: these files would lose the ISO 9660 name the boot loader looks for:"
+    printf '%s\n' "$missing" | sed 's/^/    /' >&3
+    exit 1
+fi
+grep -qxF "'/KS.CFG'" "$tmp/names.after" || die "the kickstart file did not end up at /KS.CFG"
+
+boot_entries "$result" >"$tmp/boot.after" || true
+cmp -s "$tmp/boot.before" "$tmp/boot.after" || {
+    say "error: the boot records changed:"
+    diff "$tmp/boot.before" "$tmp/boot.after" | sed 's/^/    /' >&3 || true
+    exit 1
+}
+
+xo -osirrox on -indev "stdio:$result" "${checks[@]}" >"$tmp/check.log" 2>&1 ||
+    fail_xorriso "cannot read the injected files back" "$tmp/check.log"
+cmp -s "$tmp/ks.cfg" "$tmp/check.ks" || die "the kickstart file in the ISO differs from $ks"
+for new in "$tmp"/boot*.new; do
+    cmp -s "$new" "$tmp/check.$(basename "$new" .new)" || die "a boot.cfg in the ISO was not updated"
+done
+
+dirty=0
+[ "$in_place" = 1 ] || mv -f "$part" "$out"
+say "verified: all $(( $(wc -l <"$tmp/names.before") )) original entries and the boot records are intact"
+say "done: $out"
+printf '%s\n' "$out"
