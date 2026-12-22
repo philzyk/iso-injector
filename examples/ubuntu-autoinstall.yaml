@@ -1,0 +1,19 @@
+#cloud-config
+# Example autoinstall for Ubuntu Server.
+# It installs without asking and ERASES THE LARGEST DISK.
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard: {layout: us}
+  timezone: Etc/UTC
+  identity:
+    hostname: unattended
+    username: sysadmin
+    # Replace this with the output of "openssl passwd -6". It is: CHANGE-ME-before-use-1!
+    password: "$6$jZsJiG/Dx1Ta7jvg$l7bzeCbaUAf/bIZNgOnyINmli9By.S58NFMJ8avZVZLgFwC0JHjxmH2o.o02on.6R6cTXqPVCGczhTREGDEJf0"
+  ssh:
+    install-server: true
+    allow-pw: true
+  storage:
+    layout: {name: lvm}
+  shutdown: reboot

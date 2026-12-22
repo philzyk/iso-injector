@@ -1,0 +1,53 @@
+<?xml version="1.0"?>
+<!DOCTYPE profile>
+<!-- Example AutoYaST profile for openSUSE Leap 15.
+     It installs without asking and ERASES THE FIRST DISK that is not a USB device. -->
+<profile xmlns="http://www.suse.com/1.0/yast2ns" xmlns:config="http://www.suse.com/1.0/configns">
+  <general>
+    <mode>
+      <confirm config:type="boolean">false</confirm>
+      <second_stage config:type="boolean">false</second_stage>
+    </mode>
+  </general>
+  <language><language>en_US</language></language>
+  <keyboard><keymap>us</keymap></keyboard>
+  <timezone><hwclock>UTC</hwclock><timezone>Etc/UTC</timezone></timezone>
+  <networking>
+    <dns><hostname>unattended</hostname></dns>
+    <keep_install_network config:type="boolean">true</keep_install_network>
+  </networking>
+  <partitioning config:type="list">
+    <drive>
+      <initialize config:type="boolean">true</initialize>
+      <!-- Use the first disk that is not a USB device, so that an installer stick is never the target. -->
+      <skip_list config:type="list">
+        <listentry><skip_key>driver</skip_key><skip_value>usb-storage</skip_value></listentry>
+        <listentry><skip_key>driver</skip_key><skip_value>uas</skip_value></listentry>
+      </skip_list>
+      <use>all</use>
+    </drive>
+  </partitioning>
+  <software>
+    <products config:type="list"><product>Leap</product></products>
+    <patterns config:type="list"><pattern>base</pattern><pattern>enhanced_base</pattern></patterns>
+    <packages config:type="list"><package>openssh</package></packages>
+  </software>
+  <services-manager>
+    <default_target>multi-user</default_target>
+    <services><enable config:type="list"><service>sshd</service></enable></services>
+  </services-manager>
+  <firewall>
+    <enable_firewall config:type="boolean">true</enable_firewall>
+    <zones config:type="list">
+      <zone><name>public</name><services config:type="list"><service>ssh</service></services></zone>
+    </zones>
+  </firewall>
+  <users config:type="list">
+    <!-- Replace this. Better: encrypted true, with the output of "openssl passwd -6" -->
+    <user>
+      <username>root</username>
+      <user_password>CHANGE-ME-before-use-1!</user_password>
+      <encrypted config:type="boolean">false</encrypted>
+    </user>
+  </users>
+</profile>

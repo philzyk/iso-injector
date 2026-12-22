@@ -1,249 +1,840 @@
-#!/usr/bin/env bash
-#
-# iso-injector - add a kickstart file to an ESXi installer ISO without unpacking it.
-#
-# https://github.com/philzyk/iso-injector
+#!/usr/bin/env python3
+"""iso-injector - add an answer file to an OS installer ISO without unpacking it.
 
-set -euo pipefail
+https://github.com/philzyk/iso-injector
+"""
+import argparse
+import binascii
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-VERSION=0.1.0
-PROG=${0##*/}
+VERSION = "0.2.0"
+PROG = "iso-injector"
+BLOCK = 2048
+MENU_SECONDS = 5
 
-# ESXi reads the CD through its plain ISO 9660 names, so the path is upper case.
-KS_OPTION='ks=cdrom:/KS.CFG'
 
-usage() {
-    cat <<EOF
-Usage: $PROG [options] <esxi.iso> <ks.cfg>
+class Error(Exception):
+    pass
 
-Add a kickstart file to an ESXi installer ISO and point the installer at it,
-so the ISO installs unattended. The ISO is not unpacked: the existing file
-data is reused and only the changed files and the directory are written.
 
-Options:
-  -o, --output FILE   write the new ISO to FILE (default: <esxi>-ks.iso)
-  -i, --in-place      change <esxi.iso> itself instead of writing a copy
-  -f, --force         replace FILE if it already exists
-  -h, --help          show this help
-  -V, --version       show the version
-EOF
-}
+def say(message):
+    print(f"{PROG}: {message}", file=sys.stderr)
 
-# Messages go to the real stderr, also while a command's output is being captured.
-exec 3>&2
-say() { printf '%s: %s\n' "$PROG" "$*" >&3; }
-die() { say "error: $*"; exit 1; }
 
-iso='' ks='' out='' in_place=0 force=0
-while [ $# -gt 0 ]; do
-    case $1 in
-        -o|--output)   [ $# -ge 2 ] || die "$1 needs a file name"; out=$2; shift ;;
-        --output=*)    out=${1#*=} ;;
-        -i|--in-place) in_place=1 ;;
-        -f|--force)    force=1 ;;
-        -h|--help)     usage; exit 0 ;;
-        -V|--version)  echo "$PROG $VERSION"; exit 0 ;;
-        --)            shift; break ;;
-        -?*)           die "unknown option: $1 (see --help)" ;;
-        *)             break ;;
-    esac
-    shift
-done
-[ $# -eq 2 ] || { usage >&2; exit 2; }
-iso=$1 ks=$2
+# --- Reading and writing ISO 9660 through xorriso ------------------------------
 
-command -v xorriso >/dev/null 2>&1 ||
-    die "xorriso is not installed (apt install xorriso, dnf install xorriso, brew install xorriso)"
-[ -f "$iso" ] || die "no such ISO: $iso"
-[ -f "$ks" ] || die "no such kickstart file: $ks"
-[ -s "$ks" ] || die "kickstart file is empty: $ks"
+def need(tool):
+    if not shutil.which(tool):
+        package = "mtools" if tool == "mcopy" else tool
+        raise Error(f"{package} is not installed (apt, dnf or brew install {package})")
 
-abspath() { printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd -P)" "$(basename "$1")"; }
 
-iso=$(abspath "$iso")
-if [ "$in_place" = 1 ]; then
-    [ -z "$out" ] || die "--in-place and --output cannot be combined"
-    [ -w "$iso" ] || die "cannot write to $iso"
-    out=$iso
-else
-    if [ -z "$out" ]; then
-        case $iso in
-            *.[iI][sS][oO]) out=${iso%.*}-ks.iso ;;
-            *)              out=$iso-ks.iso ;;
-        esac
-    fi
-    [ -d "$(dirname "$out")" ] || die "no such directory: $(dirname "$out")"
-    out=$(abspath "$out")
-    [ ! "$out" -ef "$iso" ] || die "output is the input ISO; use --in-place to change it directly"
-    [ ! -d "$out" ] || die "output is a directory: $out"
-    [ ! -e "$out" ] || [ "$force" = 1 ] || die "$out already exists (use --force to replace it)"
-fi
+def run(*command):
+    env = dict(os.environ, LC_ALL="C", MTOOLS_SKIP_CHECK="1")
+    return subprocess.run([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/iso-injector.XXXXXX")
-part=$out.$$.part
-dirty=0 orig_size=0
 
-# Put a half-changed ISO back the way it was. In-place, xorriso only appends
-# to the file and rewrites the volume descriptors inside the first 64 KiB.
-restore() {
-    dd if="$tmp/head" of="$iso" conv=notrunc 2>/dev/null &&
-        dd if=/dev/null of="$iso" bs=1 seek="$orig_size" 2>/dev/null
-}
+def xorriso(what, *args, fail_on="SORRY"):
+    done = run("xorriso", "-no_rc", "-abort_on", "FAILURE", "-return_with", fail_on, "32", *args)
+    if done.returncode:
+        tail = "\n    ".join(done.stderr.decode(errors="replace").strip().splitlines()[-8:])
+        raise Error(f"{what}\n    {tail}")
+    return done.stdout.decode(errors="surrogateescape")
 
-cleanup() {
-    status=$?
-    trap - EXIT
-    if [ "$dirty" = 1 ]; then
-        if restore; then say "restored $iso to its original state"
-        else say "could not restore $iso; it may be damaged"; fi
-    fi
-    rm -f "$part"
-    rm -rf "$tmp"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
-xo() { xorriso -no_rc -abort_on FAILURE -return_with SORRY 32 "$@"; }
+class Iso:
+    """What xorriso says about an image."""
 
-fail_xorriso() {  # message, log file
-    say "error: $1"
-    sed 's/^/    /' "$2" | tail -n 8 >&3
-    exit 1
-}
+    def __init__(self, path):
+        self.dev = f"stdio:{path}"
+        self.path = path
+        text = xorriso(f"{path} is not a readable ISO 9660 image", "-indev", self.dev, "-toc", "-find", "/")
+        self.files = self.quoted(text)
+        self.offers = self.field(text, r"^ISO offers *: *(.*)$")
+        with open(path, "rb") as f:
+            f.seek(16 * BLOCK)
+            head = f.read(BLOCK)
+        self.volume_id = head[40:72].decode("ascii", "replace").rstrip()
+        self.blocks = struct.unpack_from("<I", head, 80)[0]
+        self.boot = xorriso(f"cannot read the boot records of {path}", "-indev", self.dev,
+                            "-report_el_torito", "plain", "-report_system_area", "plain")
 
-# The file tree as the boot loaders see it: plain ISO 9660 names only.
-iso9660_names() {
-    xo -read_fs ecma119 -indev "stdio:$1" -find / 2>/dev/null | grep "^'/" | LC_ALL=C sort ||
-        die "cannot list the files in $1"
-}
+    @staticmethod
+    def quoted(text):
+        # xorriso prints names in shell quotes: 'it'"'"'s'
+        return [line[1:-1].replace("'\"'\"'", "'") for line in text.splitlines() if line.startswith("'/")]
 
-# Boot entries without their block addresses, which legitimately move.
-boot_entries() {
-    xo -indev "stdio:$1" -report_el_torito plain 2>/dev/null | awk '
-        /^El Torito boot img/ { sub(/[ \t]*[0-9]+[ \t]*$/, ""); print }
-        /^El Torito (cat path|img path|img opts)/ { print }'
-}
+    @staticmethod
+    def field(text, pattern):
+        match = re.search(pattern, text, re.M)
+        return match.group(1).strip() if match else ""
 
-# --- Look at the ISO ---------------------------------------------------------
+    def find(self, path):
+        """The image's own spelling of a path, whatever its case."""
+        return next((f for f in self.files if f.lower() == path.lower()), None)
 
-xo -indev "stdio:$iso" -toc -find / >"$tmp/probe" 2>"$tmp/probe.log" ||
-    fail_xorriso "$iso is not a readable ISO 9660 image" "$tmp/probe.log"
-grep "^'/" "$tmp/probe" >"$tmp/tree" || die "$iso contains no files"
+    def plain_names(self):
+        """The file tree without Rock Ridge or Joliet: what simple boot loaders see."""
+        return set(self.quoted(xorriso(f"cannot list {self.path}", "-read_fs", "ecma119", "-indev", self.dev,
+                                       "-find", "/")))
 
-# The image's own spelling of a path. Rock Ridge names may be lower case.
-iso_path() { { LC_ALL=C grep -ixF -- "'$1'" "$tmp/tree" || true; } | head -n 1 | sed "s/^'//; s/'\$//"; }
+    def boot_entries(self):
+        """El Torito entries without their block addresses, which legitimately move."""
+        entries = []
+        for line in self.boot.splitlines():
+            if line.startswith("El Torito boot img"):
+                entries.append(line.rsplit(None, 1)[0])
+            elif re.match(r"El Torito (cat path|img path|img opts)", line):
+                entries.append(line)
+        return entries
 
-bios_cfg=$(iso_path /boot.cfg)
-efi_cfg=$(iso_path /efi/boot/boot.cfg)
-[ -n "$bios_cfg$efi_cfg" ] ||
-    die "not an ESXi installer ISO: no /BOOT.CFG or /EFI/BOOT/BOOT.CFG found"
+    def usb_boot(self):
+        """Whether a partition points UEFI firmware at the boot image when the ISO is written to USB."""
+        marks = r"^MBR partition +: +\d+ +0x\w+ +0xef |^GPT partname local : +\d+ +Appended"
+        return bool(re.search(marks, self.boot, re.M))
 
-boot_entries "$iso" >"$tmp/boot.before" || true
-[ -s "$tmp/boot.before" ] || die "$iso has no boot record, so it is not a bootable installer"
+    def extract(self, paths, folder):
+        """Read files out of the image; returns {path: bytes}."""
+        folder.mkdir()
+        args = []
+        for i, path in enumerate(paths):
+            args += ["-extract", path, folder / str(i)]
+        if args:
+            xorriso(f"cannot read files from {self.path}", "-osirrox", "on", "-indev", self.dev, *args)
+        return {path: (folder / str(i)).read_bytes() for i, path in enumerate(paths)}
 
-ks_path=$(iso_path /ks.cfg)
-if [ -z "$ks_path" ]; then
-    case ${bios_cfg:-$efi_cfg} in
-        *.cfg) ks_path=/ks.cfg ;;
-        *)     ks_path=/KS.CFG ;;
-    esac
-fi
 
-# --- Prepare the changed files -----------------------------------------------
+# --- Editing boot menus --------------------------------------------------------
 
-cp "$ks" "$tmp/ks.cfg"
-chmod 644 "$tmp/ks.cfg"
+def add_options(line, options, drop=()):
+    """Put kernel options on a boot line, replacing older values of the same options."""
+    ending = "\r" if line.endswith("\r") else ""
+    keys = {o.split("=")[0] for o in options}
+    indent = re.match(r"\s*", line).group()
+    words = [w for w in line.split() if w.split("=")[0] not in keys and w not in drop]
+    at = words.index("---") if "---" in words else len(words)
+    return indent + " ".join(words[:at] + options + words[at:]) + ending
 
-maps=(-map "$tmp/ks.cfg" "$ks_path")
-checks=(-extract "$ks_path" "$tmp/check.ks")
-changed='' n=0
-for cfg in "$bios_cfg" "$efi_cfg"; do
-    [ -n "$cfg" ] || continue
-    n=$((n + 1))
-    xo -osirrox on -indev "stdio:$iso" -extract "$cfg" "$tmp/boot$n.old" >"$tmp/extract.log" 2>&1 ||
-        fail_xorriso "cannot read $cfg from the ISO" "$tmp/extract.log"
-    # Replace any ks= already in kernelopt, keep every other option and line.
-    awk -v ks="$KS_OPTION" '
-        /^kernelopt=/ {
-            cr = sub(/\r$/, "")
-            n = split(substr($0, 11), word, /[ \t]+/)
-            opts = ""
-            for (i = 1; i <= n; i++)
-                if (word[i] != "" && word[i] !~ /^ks=/) opts = opts word[i] " "
-            $0 = "kernelopt=" opts ks (cr ? "\r" : "")
-            found = 1
+
+def edit_menu(text, options, wanted, unwanted, drop=()):
+    """Add options to every installer entry of a GRUB or ISOLINUX menu."""
+    out = []
+    for line in text.split("\n"):
+        if (re.match(r"\s*(linux|linuxefi|linux16|append)\s", line, re.I)
+                and re.search(wanted, line) and not re.search(unwanted, line)):
+            line = add_options(line, options, drop)
+        out.append(line)
+    return "\n".join(out)
+
+
+def grub_timeout(text):
+    """Make a GRUB menu start its default entry by itself."""
+    pattern = re.compile(r"^(\s*(?:set\s+)?timeout=).*$", re.M)
+    if pattern.search(text):
+        return pattern.sub(rf"\g<1>{MENU_SECONDS}", text)
+    return text.rstrip("\n") + f"\nset default=0\nset timeout={MENU_SECONDS}\n"
+
+
+class Family:
+    """One kind of installer: an answer file in the image plus an option on the kernel command line."""
+    rescue = r"rescue|upgrade=1|systemboot=1|mediacheck=1"
+    drop = ()
+
+    def __init__(self, iso, answer):
+        self.iso, self.answer = iso, answer
+
+    def additions(self):
+        return {"/" + self.file: self.answer}
+
+    def stale(self):
+        """Answer files of an earlier run that the installer must no longer find."""
+        return []
+
+    def menus(self):
+        pattern = r"/(isolinux|syslinux|boot|EFI)/(.*/)?[^/]+\.cfg"
+        return [f for f in self.iso.files if re.fullmatch(pattern, f, re.I)]
+
+    def edit(self, name, text):
+        options = self.options(text)
+        new = edit_menu(text, options, self.kernel, self.rescue, self.drop)
+        if name.lower().endswith("/grub.cfg"):
+            if new != text:
+                new = grub_timeout(new)
+        elif re.search(r"/(isolinux|syslinux|loader)/", name, re.I):
+            # ISOLINUX: "ontimeout" would start an entry other than the default one.
+            new = re.sub(r"(?im)^\s*(ontimeout|menu autoboot)\s.*\n?", "", new)
+            new = re.sub(r"(?im)^(\s*timeout\s+)\d+", rf"\g<1>{MENU_SECONDS * 10}", new)
+        return new
+
+    def points_here(self, text):
+        """Whether a menu already starts the installer with this tool's answer file."""
+        return all(option in text for option in self.options(text))
+
+
+class RedHat(Family):
+    title, file = "Fedora/RHEL family", "ks.cfg"
+    kernel = r"inst\.stage2=|/pxeboot/|inst\.repo="
+    # The image no longer matches the checksum that this check compares it with.
+    drop = ("rd.live.check",)
+
+    @staticmethod
+    def matches(iso):
+        return iso.find("/images/pxeboot/vmlinuz") and iso.find("/.discinfo")
+
+    def options(self, text):
+        # The menu already names the medium in the way this release expects.
+        medium = re.search(r"inst\.stage2=(hd:LABEL=[^\s:]+)", text)
+        medium = medium.group(1) if medium else "hd:LABEL=" + self.iso.volume_id.replace(" ", "\\x20")
+        return [f"inst.ks={medium}:/{self.file}"]
+
+
+class Suse(Family):
+    title, file = "SUSE (AutoYaST)", "autoinst.xml"
+    kernel = r"/loader/linux(\s|$)|initrd=initrd"
+
+    @staticmethod
+    def matches(iso):
+        return iso.find("/boot/x86_64/loader/linux") and not Agama.matches(iso)
+
+    def options(self, text):
+        return [f"autoyast=label://{self.iso.volume_id}/{self.file}"]
+
+    def edit(self, name, text):
+        new = super().edit(name, text)
+        if new != text:  # the stock BIOS menu starts the hard disk, not the installer
+            new = re.sub(r"(?m)^(default\s+)harddisk\b", r"\1linux", new)
+        return new
+
+
+class Agama(Family):
+    """The installer of openSUSE Leap 16 and SLES 16. It also accepts AutoYaST profiles."""
+    title = "SUSE (Agama)"
+    kernel = r"/loader/linux\s"
+    rescue = r"mediacheck=1|agama\.service"
+    files = ("autoinst.json", "autoinst.jsonnet", "autoinst.xml")
+
+    @staticmethod
+    def matches(iso):
+        return iso.find("/boot/x86_64/loader/linux") and iso.find("/LiveOS/squashfs.img")
+
+    @property
+    def file(self):
+        if self.answer.lstrip().startswith(b"<"):
+            return "autoinst.xml"
+        try:
+            json.loads(self.answer)
+            return "autoinst.json"
+        except ValueError:
+            return "autoinst.jsonnet"
+
+    def stale(self):
+        return ["/" + f for f in self.files if f != self.file]
+
+    def options(self, text):
+        # The installer finds the ISO mounted there.
+        return [f"inst.auto=file:///run/initramfs/live/{self.file}"]
+
+    def edit(self, name, text):
+        new = super().edit(name, text) if "agama" in text.lower() else text
+        title = None
+        for line in new.split("\n"):
+            entry = re.match(r"\s*menuentry\s+([\"'])(.*?)\1", line)
+            if entry:
+                title = entry.group(2)
+            elif "inst.auto=" in line:
+                # On BIOS the stock default entry starts the hard disk.
+                return re.sub(r"(?m)^set default=.*$", f'set default="{title}"', new, count=1)
+        return new
+
+
+class Ubuntu(Family):
+    title = "Ubuntu (autoinstall)"
+    kernel = r"/casper/"
+
+    @staticmethod
+    def matches(iso):
+        return any(re.fullmatch(r"/casper/(hwe-)?vmlinuz(\.efi)?", f) for f in iso.files) and \
+            any(f.startswith("/casper/") and "subiquity" in f or f == "/casper/install-sources.yaml"
+                for f in iso.files)
+
+    nocloud = r"ds=nocloud\;s=/cdrom/nocloud/"  # GRUB would take a bare semicolon as the end of the command
+
+    def cloud(self):
+        return self.answer.lstrip().startswith(b"#cloud-config")
+
+    def stale(self):
+        return ["/autoinstall.yaml"] if self.cloud() else ["/nocloud"]
+
+    def additions(self):
+        if self.cloud():
+            return {"/nocloud/user-data": self.answer, "/nocloud/meta-data": b""}
+        return {"/autoinstall.yaml": self.answer}
+
+    def options(self, text):
+        return ["autoinstall"] + ([self.nocloud] if self.cloud() else [])
+
+    def edit(self, name, text):
+        return super().edit(name, text.replace(" " + self.nocloud, ""))
+
+
+class Debian(Family):
+    title, file = "Debian (preseed)", "preseed.cfg"
+    kernel = r"/install[^/\s]*/"
+
+    @staticmethod
+    def matches(iso):
+        return iso.find("/.disk/info") and any(re.fullmatch(r"/install[^/]*/vmlinuz", f) for f in iso.files)
+
+    def options(self, text):
+        return ["auto=true", "priority=critical", f"file=/cdrom/{self.file}"]
+
+
+class Esxi(Family):
+    title = "VMware ESXi"
+    # ESXi reads the CD through its plain ISO 9660 names, so the path is upper case.
+    option = "ks=cdrom:/KS.CFG"
+
+    @staticmethod
+    def matches(iso):
+        return iso.find("/boot.cfg") or iso.find("/efi/boot/boot.cfg")
+
+    def menus(self):
+        return [f for f in map(self.iso.find, ("/boot.cfg", "/efi/boot/boot.cfg")) if f]
+
+    def additions(self):
+        lower = self.menus()[0].endswith(".cfg")
+        return {self.iso.find("/ks.cfg") or ("/ks.cfg" if lower else "/KS.CFG"): self.answer}
+
+    def edit(self, name, text):
+        def fix(match):
+            words = [w for w in match.group(1).split() if not w.startswith("ks=")]
+            return "kernelopt=" + " ".join(words + [self.option]) + match.group(2)
+        new, count = re.subn(r"(?m)^kernelopt=([^\r\n]*)(\r?)$", fix, text)
+        if not count:
+            raise Error(f"not an ESXi installer ISO: {name} has no kernelopt= line")
+        return new
+
+    def points_here(self, text):
+        return self.option in text
+
+
+FAMILIES = [Esxi, RedHat, Agama, Suse, Ubuntu, Debian]
+
+
+# --- Linux and ESXi: let xorriso write the changed files -------------------------
+
+def efi_image(iso):
+    """The FAT image that UEFI firmware boots, if it is a file in the image."""
+    number = Iso.field(iso.boot, r"^El Torito boot img : +(\d+) +UEFI ")
+    return Iso.field(iso.boot, rf"^El Torito img path : +{number} +(/.*)$") if number else ""
+
+
+def appended_efi_partition(iso, image):
+    """Number of a partition that holds a second copy of the UEFI boot image, or None."""
+    number = Iso.field(iso.boot, r"^GPT partname local : +(\d+) +Appended\d+$")
+    if not number:
+        return None
+    start, _ = Iso.field(iso.boot, rf"^GPT start and size : +{number} +(.*)$").split()
+    with open(iso.path, "rb") as f:
+        f.seek(int(start) * 512)
+        return number if f.read(len(image)) == image else None
+
+
+def inject_xorriso(source, target, answer, tmp, in_place):
+    need("xorriso")
+    iso = Iso(source)
+    kind = next((k for k in FAMILIES if k.matches(iso)), None)
+    if not kind:
+        raise Error(f"{source} is not an installer this tool knows "
+                    "(Windows, ESXi, Fedora/RHEL family, Debian, Ubuntu, SUSE)")
+    if not iso.boot_entries():
+        raise Error(f"{source} has no boot record, so it is not a bootable installer")
+    family = kind(iso, answer)
+
+    # Work out every file that changes.
+    old = iso.extract(family.menus(), tmp / "old")
+    new, already = {}, []
+    for name, data in old.items():
+        text = data.decode("utf-8", "surrogateescape")
+        edited = family.edit(name, text).encode("utf-8", "surrogateescape")
+        if edited != data:
+            new[name] = edited
+        elif family.points_here(text):  # the ISO went through this tool before
+            already.append(name)
+    if not new and not already:
+        raise Error(f"found no {family.title} installer entry in the boot menus")
+
+    extra = []
+    grub = next((n for n in new if n.lower() == "/efi/boot/grub.cfg"), None)
+    image_name = efi_image(iso)
+    if grub and image_name:
+        # UEFI boots a FAT image with its own copy of the menu.
+        need("mcopy")
+        image = iso.extract([image_name], tmp / "efi")[image_name]
+        fat = tmp / "efi.img"
+        fat.write_bytes(image)
+        inner = run("mtype", "-i", fat, "::/EFI/BOOT/grub.cfg")
+        if inner.returncode == 0:
+            (tmp / "grub.cfg").write_bytes(
+                family.edit(grub, inner.stdout.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape"))
+            done = run("mcopy", "-o", "-i", fat, tmp / "grub.cfg", "::/EFI/BOOT/grub.cfg")
+            if done.returncode == 0 and b"has no label" in run("mlabel", "-s", "-i", fat, "::").stdout:
+                # On a USB stick, Linux lists a partition without a label under the label of the
+                # whole ISO, and an installer that looks for the ISO by label can open this one.
+                done = run("mlabel", "-i", fat, "::EFIBOOT")
+            if done.returncode:
+                raise Error("cannot update the UEFI boot image: " + done.stderr.decode(errors="replace").strip())
+            new[image_name] = fat.read_bytes()
+            partition = appended_efi_partition(iso, image)
+            if partition:
+                extra = ["-append_partition", partition, "0xef", fat]
+
+    menus = list(new)
+    new.update({(iso.find(n) or n): d for n, d in family.additions().items()})
+    stale = [n for n in map(iso.find, family.stale()) if n]
+    removed = {f for f in iso.files for n in stale if f == n or f.startswith(n + "/")}
+
+    sums = iso.find("/md5sum.txt")
+    if sums:
+        text = iso.extract([sums], tmp / "sums")[sums].decode("utf-8", "surrogateescape")
+        for name, data in new.items():
+            text = re.sub(rf"(?m)^[0-9a-f]{{32}}(\s+\.{re.escape(name)})$",
+                          lambda m, d=data: hashlib.md5(d).hexdigest() + m.group(1), text)
+        new[sums] = text.encode("utf-8", "surrogateescape")
+
+    # Write the flavour of ISO 9660 that came in, so untouched files keep their names.
+    names = iso.plain_names()
+    if iso.offers.startswith("Only_ECMA_119"):
+        flavour = ["-compliance", "full_ascii", "-rockridge", "off"]
+    elif kind is Esxi:
+        long_name = any(re.search(r"[^/.]{9}|\.[^/.]{4}|\.[^/]*\.", n) for n in names)
+        flavour = ["-compliance", "7bit_ascii" if long_name else "7bit_ascii:iso_9660_level=1"]
+    else:
+        flavour = []
+    if "Joliet" in iso.offers:
+        flavour += ["-joliet", "on"]
+
+    (tmp / "new").mkdir()
+    maps = []
+    for i, (name, data) in enumerate(new.items()):
+        local = tmp / "new" / str(i)
+        local.write_bytes(data)
+        local.chmod(0o644)
+        maps += ["-map", local, name]
+
+    say(f"{family.title}: adding {', '.join(family.additions())} " +
+        (f"and updating {', '.join(menus)}" if menus else "(the boot menus already point to it)"))
+    if in_place:
+        device = ["-dev", f"stdio:{target}"]
+    else:
+        # no_emul_toc: one plain session starting at block 0, like the original image.
+        device = ["-indev", iso.dev, "-outdev", f"stdio:{target}", "-compliance", "no_emul_toc"]
+    # SORRY can be harmless here (openSUSE's partition table is one xorriso rewrites in its own
+    # style), so only a real failure stops it. The checks below look at what was written.
+    xorriso("xorriso could not write the ISO", *device, *flavour, "-boot_image", "any", "replay", *extra,
+            *(["-rm_r", *stale, "--"] if stale else []), *maps, fail_on="FAILURE")
+
+    # Check the result before handing it over.
+    result = Iso(target)
+    missing = set(iso.files) - set(result.files) - removed
+    if removed & set(result.files):
+        raise Error("an older answer file is still in the ISO")
+    if kind is Esxi:
+        after = result.plain_names()
+        missing |= names - after
+        if "/KS.CFG" not in after:
+            raise Error("the kickstart file did not end up at /KS.CFG")
+    if missing:
+        raise Error("these files would lose the name the boot loader looks for:\n    "
+                    + "\n    ".join(sorted(missing)))
+    if result.volume_id != iso.volume_id:
+        raise Error("the volume label changed")
+    if result.boot_entries() != iso.boot_entries():
+        raise Error("the boot records changed:\n    " + "\n    ".join(
+            sorted(set(result.boot_entries()) ^ set(iso.boot_entries()))))
+    if iso.usb_boot() and not result.usb_boot():
+        raise Error("the UEFI partition for USB boot was lost")
+    if result.extract(list(new), tmp / "check") != new:
+        raise Error("a file read back from the ISO differs from what was written")
+    if extra and appended_efi_partition(result, new[image_name]) is None:
+        raise Error("the UEFI boot partition was not updated")
+    return len(iso.files)
+
+
+# --- Windows: add a file to the UDF file system ----------------------------------
+
+class Udf:
+    """Just enough UDF 1.02 to add one file to the root folder of a Microsoft ISO."""
+
+    def __init__(self, f):
+        self.f = f
+        f.seek(0, os.SEEK_END)
+        self.blocks = -(-f.tell() // BLOCK)
+        anchor = self.block(256)
+        self.check(anchor, 2)
+        length, main, _, reserve = struct.unpack_from("<4I", anchor, 16)
+        self.anchor = anchor
+        self.partitions, volumes = [], []
+        for base in (main, reserve):
+            for lba in range(base, base + length // BLOCK):
+                d = self.block(lba)
+                tag = struct.unpack_from("<H", d)[0]
+                if tag == 5:
+                    self.check(d, 5)
+                    self.partitions.append(lba)
+                elif tag == 6:
+                    self.check(d, 6)
+                    volumes.append(d)
+                elif tag in (0, 8):
+                    break
+        if not volumes or len(self.partitions) != 2:
+            raise Error("unsupported UDF layout: expected one partition")
+        volume = volumes[0]
+        block_size, maps, map_type = (struct.unpack_from("<I", volume, 212)[0],
+                                      struct.unpack_from("<I", volume, 268)[0], volume[440])
+        if (block_size, maps, map_type) != (BLOCK, 1, 1):
+            raise Error("unsupported UDF layout: not a plain Microsoft ISO")
+        self.start, self.length = struct.unpack_from("<II", self.block(self.partitions[0]), 188)
+        self.integrity = struct.unpack_from("<I", volume, 436)[0]
+        self.check(self.block(self.integrity), 9)
+        fileset = self.block(self.start + struct.unpack_from("<I", volume, 252)[0])
+        self.check(fileset, 256)
+        self.root = struct.unpack_from("<I", fileset, 404)[0]
+
+    def block(self, lba, count=1):
+        self.f.seek(lba * BLOCK)
+        return self.f.read(count * BLOCK)
+
+    @staticmethod
+    def check(d, tag):
+        size = struct.unpack_from("<H", d, 10)[0]
+        if (struct.unpack_from("<H", d)[0] != tag or sum(d[:4] + d[5:16]) & 0xFF != d[4]
+                or binascii.crc_hqx(d[16:16 + size], 0) != struct.unpack_from("<H", d, 8)[0]):
+            raise Error("unsupported or damaged UDF structure")
+
+    @staticmethod
+    def seal(d, location=None):
+        """Recompute the checksums in a descriptor tag."""
+        d = bytearray(d)
+        if location is not None:
+            struct.pack_into("<I", d, 12, location)
+        size = struct.unpack_from("<H", d, 10)[0]
+        struct.pack_into("<H", d, 8, binascii.crc_hqx(bytes(d[16:16 + size]), 0))
+        d[4] = sum(d[:4] + d[5:16]) & 0xFF
+        return bytes(d)
+
+    def entry(self, icb):
+        d = self.block(self.start + icb)
+        self.check(d, 261)
+        if struct.unpack_from("<H", d, 34)[0] & 7:
+            raise Error("unsupported UDF file entry")
+        size, used = struct.unpack_from("<II", d, 168)
+        extents = [struct.unpack_from("<II", d, 176 + size + i) for i in range(0, used, 8)]
+        return d, [(n & 0x3FFFFFFF, at) for n, at in extents if n & 0x3FFFFFFF]
+
+    def read(self, icb):
+        d, extents = self.entry(icb)
+        return b"".join(self.block(self.start + at, -(-n // BLOCK))[:n] for n, at in extents)
+
+    def folder(self, icb):
+        """The records of a folder: (name, is_folder, icb, raw record)."""
+        data, pos, records = self.read(icb), 0, []
+        while pos < len(data):
+            flags, name_size = data[pos + 18], data[pos + 19]
+            use = struct.unpack_from("<H", data, pos + 36)[0]
+            size = (38 + use + name_size + 3) & ~3
+            raw = data[pos:pos + size]
+            self.check(raw, 257)
+            name = raw[38 + use:38 + use + name_size]
+            name = name[1:].decode("utf-16-be" if name[:1] == b"\x10" else "latin-1")
+            if not flags & 4:  # not deleted
+                records.append((name, bool(flags & 2), struct.unpack_from("<I", raw, 24)[0], raw))
+            pos += size
+        return records
+
+    def find(self, path):
+        icb = self.root
+        for part in path.strip("/").split("/"):
+            icb = next((i for n, _, i, _ in self.folder(icb) if n.lower() == part.lower()), None)
+            if icb is None:
+                return None
+        return icb
+
+    def resized_entry(self, d, icb, size, at, unique=None):
+        """A file entry like d, but describing one extent."""
+        attributes = struct.unpack_from("<I", d, 168)[0]
+        new = bytearray(d[:176 + attributes] + struct.pack("<II", size, at)).ljust(BLOCK, b"\0")
+        struct.pack_into("<QQ", new, 56, size, -(-size // BLOCK))
+        struct.pack_into("<I", new, 172, 8)
+        struct.pack_into("<H", new, 10, 176 + attributes + 8 - 16)
+        if unique is not None:
+            struct.pack_into("<Q", new, 160, unique)
+        return self.seal(new, icb)
+
+    def add(self, name, data):
+        """Plan the blocks that add a root file; returns {block: bytes} and the new size in blocks."""
+        records = self.folder(self.root)
+        replaced = [r for r in records if r[0].lower() == name.lower()]
+        template = next((i for n, is_dir, i, _ in records if n and not is_dir), None)
+        if template is None:
+            raise Error("unsupported UDF layout: no files in the root folder")
+        header = bytearray(self.block(self.integrity))
+        unique = struct.unpack_from("<Q", header, 40)[0]
+
+        end = max(self.blocks, self.start + self.length)
+        file_icb = end - self.start
+        file_at = file_icb + 1
+        folder_at = file_at + -(-len(data) // BLOCK)
+
+        # A folder record: tag, version, flags, name length, address, name.
+        text = b"\x10" + name.encode("utf-16-be")
+        record = struct.pack("<HHBBHHHIHBBIIHHIH", 257, 2, 0, 0, 0, 0, 0, 0, 1, 0, len(text),
+                             BLOCK, file_icb, 0, 0, unique & 0xFFFFFFFF, 0) + text
+        record = bytearray(record + b"\0" * (-len(record) % 4))
+        struct.pack_into("<H", record, 10, len(record) - 16)
+        listing = b""
+        for raw in [r[3] for r in records if r not in replaced] + [bytes(record)]:
+            listing += self.seal(raw, folder_at + len(listing) // BLOCK)
+        last = self.start + folder_at + -(-len(listing) // BLOCK)
+
+        def pad(d):
+            return d + b"\0" * (-len(d) % BLOCK)
+
+        out = {
+            end: self.resized_entry(self.entry(template)[0], file_icb, len(data), file_at, unique),
+            self.start + file_at: pad(data),
+            self.start + folder_at: pad(listing),
+            last: self.seal(self.anchor, last),  # UDF wants an anchor in the last block
+            self.start + self.root: self.resized_entry(self.entry(self.root)[0], self.root, len(listing), folder_at),
         }
-        { print }
-        END { exit found ? 0 : 1 }
-    ' "$tmp/boot$n.old" >"$tmp/boot$n.new" ||
-        die "not an ESXi installer ISO: $cfg has no kernelopt= line"
-    chmod 644 "$tmp/boot$n.new"
-    maps+=(-map "$tmp/boot$n.new" "$cfg")
-    checks+=(-extract "$cfg" "$tmp/check.boot$n")
-    changed="$changed $cfg"
-done
+        size = last + 1
+        for lba in self.partitions:
+            d = bytearray(self.block(lba))
+            struct.pack_into("<I", d, 192, size - self.start)
+            out[lba] = self.seal(d)
+        struct.pack_into("<Q", header, 40, unique + 1)
+        struct.pack_into("<I", header, 84, size - self.start)
+        if not replaced:
+            struct.pack_into("<I", header, 120, struct.unpack_from("<I", header, 120)[0] + 1)
+        out[self.integrity] = self.seal(header)
+        volume = bytearray(self.block(16))
+        struct.pack_into("<I", volume, 80, size)
+        struct.pack_into(">I", volume, 84, size)
+        out[16] = bytes(volume)
+        return out, size
 
-# Write the same flavour of ISO 9660 that came in, so every untouched file keeps its name.
-iso9660_names "$iso" >"$tmp/names.before"
-offers=$(sed -n 's/^ISO offers *: *//p' "$tmp/probe")
-case $offers in
-    Only_ECMA_119*)
-        flavour=(-compliance full_ascii -rockridge off) ;;
-    *)
-        flavour=(-compliance 7bit_ascii)
-        # Rock Ridge names can be longer than the 8.3 names the boot loaders see. Keep those 8.3.
-        LC_ALL=C grep -qE "[^/.']{9}|\.[^/.']{4}|\.[^/']*\." "$tmp/names.before" ||
-            flavour=(-compliance 7bit_ascii:iso_9660_level=1) ;;
-esac
-case $offers in *Joliet*) flavour+=(-joliet on) ;; esac
+    def rename(self, folder, old, new):
+        """The blocks that give a file a new name of the same length; {} if it is not there."""
+        icb = self.find(folder)
+        if icb is None:
+            return {}
+        data, pos, found = bytearray(self.read(icb)), 0, False
+        while pos < len(data):
+            use, size = struct.unpack_from("<H", data, pos + 36)[0], data[pos + 19]
+            at, end = pos + 38 + use, pos + ((38 + use + size + 3) & ~3)
+            wide = data[at:at + 1] == b"\x10"
+            if size and data[at + 1:at + size].decode("utf-16-be" if wide else "latin-1").lower() == old:
+                data[at + 1:at + size] = new.encode("utf-16-be" if wide else "latin-1")
+                data[pos:end] = self.seal(data[pos:end])
+                found = True
+            pos = end
+        out, pos = {}, 0
+        for size, at in self.entry(icb)[1] if found else []:
+            for i in range(0, size, BLOCK):
+                block = bytearray(self.block(self.start + at + i // BLOCK))
+                piece = data[pos + i:pos + min(i + BLOCK, size)]
+                block[:len(piece)] = piece
+                out[self.start + at + i // BLOCK] = bytes(block)
+            pos += size
+        return out
 
-# --- Write ---------------------------------------------------------------------
+    def skip_key_press(self):
+        """Start Setup without "Press any key to boot from CD or DVD".
 
-say "adding $ks_path and setting $KS_OPTION in$changed"
-if [ "$in_place" = 1 ]; then
-    head -c 65536 "$iso" >"$tmp/head"
-    orig_size=$(( $(wc -c <"$iso") ))
-    dirty=1
-    target=(-dev "stdio:$iso")
-    result=$iso
-else
-    rm -f "$part"
-    # no_emul_toc: one plain session starting at block 0, like the original image.
-    target=(-indev "stdio:$iso" -outdev "stdio:$part" -compliance no_emul_toc)
-    result=$part
-fi
-xo "${target[@]}" "${flavour[@]}" -boot_image any replay "${maps[@]}" >"$tmp/write.log" 2>&1 ||
-    fail_xorriso "xorriso could not write the ISO" "$tmp/write.log"
+        BIOS: the boot manager only asks while it finds /boot/bootfix.bin.
+        UEFI: Microsoft ships a second boot image that does not ask.
+        """
+        out = self.rename("/boot", "bootfix.bin", "bootfix.off")
+        out.update(self.uefi_no_prompt())
+        return out
 
-# --- Check the result before handing it over ---------------------------------
+    def uefi_no_prompt(self):
+        prompt, quiet = (self.find(f"/efi/microsoft/boot/{n}") for n in ("efisys.bin", "efisys_noprompt.bin"))
+        record = self.block(17)
+        if prompt is None or quiet is None or record[7:30] != b"EL TORITO SPECIFICATION":
+            return {}
+        at = struct.unpack_from("<I", record, 71)[0]
+        catalog = bytearray(self.block(at))
+        image, wanted = self.read(prompt), self.entry(quiet)[1]
+        platform, pos = catalog[1], 32
+        while pos < BLOCK:
+            if catalog[pos] in (0x90, 0x91):
+                platform = catalog[pos + 1]
+            elif catalog[pos] == 0x88 and platform == 0xEF:
+                current = struct.unpack_from("<I", catalog, pos + 8)[0]
+                if self.block(current, -(-len(image) // BLOCK))[:len(image)] == image and len(wanted) == 1:
+                    struct.pack_into("<I", catalog, pos + 8, self.start + wanted[0][1])
+                    return {at: bytes(catalog)}
+            pos += 32
+        return {}
 
-iso9660_names "$result" >"$tmp/names.after"
-missing=$(LC_ALL=C comm -23 "$tmp/names.before" "$tmp/names.after")
-if [ -n "$missing" ]; then
-    say "error: these files would lose the ISO 9660 name the boot loader looks for:"
-    printf '%s\n' "$missing" | sed 's/^/    /' >&3
-    exit 1
-fi
-grep -qxF "'/KS.CFG'" "$tmp/names.after" || die "the kickstart file did not end up at /KS.CFG"
 
-boot_entries "$result" >"$tmp/boot.after" || true
-cmp -s "$tmp/boot.before" "$tmp/boot.after" || {
-    say "error: the boot records changed:"
-    diff "$tmp/boot.before" "$tmp/boot.after" | sed 's/^/    /' >&3 || true
-    exit 1
-}
+def is_windows(path):
+    with open(path, "rb") as f:
+        f.seek(16 * BLOCK)
+        if b"NSR0" not in f.read(16 * BLOCK):
+            return False
+        try:
+            udf = Udf(f)
+            return udf.find("/sources/boot.wim") is not None and udf.find("/setup.exe") is not None
+        except (Error, struct.error, IndexError):
+            return False
 
-xo -osirrox on -indev "stdio:$result" "${checks[@]}" >"$tmp/check.log" 2>&1 ||
-    fail_xorriso "cannot read the injected files back" "$tmp/check.log"
-cmp -s "$tmp/ks.cfg" "$tmp/check.ks" || die "the kickstart file in the ISO differs from $ks"
-for new in "$tmp"/boot*.new; do
-    cmp -s "$new" "$tmp/check.$(basename "$new" .new)" || die "a boot.cfg in the ISO was not updated"
-done
 
-dirty=0
-[ "$in_place" = 1 ] || mv -f "$part" "$out"
-say "verified: all $(( $(wc -l <"$tmp/names.before") )) original entries and the boot records are intact"
-say "done: $out"
-printf '%s\n' "$out"
+def inject_windows(target, answer):
+    name = "autounattend.xml"
+    with open(target, "r+b") as f:
+        udf = Udf(f)
+        before = {n.lower(): i for n, _, i, _ in udf.folder(udf.root)}
+        changes, size = udf.add(name, answer)
+        boot = udf.skip_key_press()
+        changes.update(boot)
+        say(f"Windows: adding /{name}" + (" and turning off \"Press any key to boot from CD\"" if boot else ""))
+        for lba, data in sorted(changes.items(), reverse=True):  # new data first, pointers to it last
+            f.seek(lba * BLOCK)
+            f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+        udf = Udf(f)
+        after = {n.lower(): i for n, _, i, _ in udf.folder(udf.root)}
+        icb = after.pop(name, None)
+        before.pop(name, None)
+        if (icb is None or udf.read(icb) != answer or after != before or udf.blocks != size
+                or udf.find("/boot/bootfix.bin") is not None or udf.skip_key_press()):
+            raise Error("the ISO does not read back as written")
+    return len(before)
+
+
+# --- Command line ------------------------------------------------------------------
+
+class Backup:
+    """Everything an in-place change can overwrite, so that it can be undone.
+
+    Both writers append after the end of the volume and touch only these places before it.
+    """
+
+    def __init__(self, path):
+        self.path, self.size, self.saved = path, os.path.getsize(path), []
+        with open(path, "rb") as f:
+            self.save(f, 0, 512 * BLOCK)
+            f.seek(16 * BLOCK + 80)
+            end = struct.unpack("<I", f.read(4))[0] * BLOCK
+            if end < self.size:
+                self.save(f, end, self.size - end)
+            if is_windows(path):
+                udf = Udf(f)
+                for lba in [*udf.partitions, udf.integrity, udf.start + udf.root, *udf.skip_key_press()]:
+                    self.save(f, lba * BLOCK, BLOCK)
+
+    def save(self, f, at, size):
+        f.seek(at)
+        self.saved.append((at, f.read(size)))
+
+    def restore(self):
+        with open(self.path, "r+b") as f:
+            for at, data in self.saved:
+                f.seek(at)
+                f.write(data)
+            f.truncate(self.size)
+
+
+def arguments():
+    p = argparse.ArgumentParser(prog=PROG, description=(
+        "Add an answer file (kickstart, preseed, autoinstall, AutoYaST, Agama profile or autounattend.xml) to an OS "
+        "installer ISO and make the ISO use it, so the system installs unattended. The ISO is not unpacked."))
+    p.add_argument("iso", type=Path, help="installer ISO")
+    p.add_argument("answer", type=Path, help="answer file for that installer")
+    p.add_argument("-o", "--output", type=Path, metavar="FILE",
+                   help="write the new ISO to FILE (default: <iso>-unattended.iso)")
+    p.add_argument("-i", "--in-place", action="store_true", help="change <iso> itself instead of writing a copy")
+    p.add_argument("-f", "--force", action="store_true", help="replace FILE if it already exists")
+    p.add_argument("-V", "--version", action="version", version=f"{PROG} {VERSION}")
+    return p.parse_args()
+
+
+def main():
+    args = arguments()
+    if not args.iso.is_file():
+        raise Error(f"no such ISO: {args.iso}")
+    if not args.answer.is_file():
+        raise Error(f"no such answer file: {args.answer}")
+    answer = args.answer.read_bytes()
+    if not answer.strip():
+        raise Error(f"answer file is empty: {args.answer}")
+    iso = args.iso.resolve()
+    with open(iso, "rb") as f:
+        f.seek(16 * BLOCK)
+        if f.read(BLOCK)[1:6] != b"CD001":
+            raise Error(f"{args.iso} is not an ISO 9660 image")
+
+    if args.in_place:
+        if args.output:
+            raise Error("--in-place and --output cannot be combined")
+        if not os.access(iso, os.W_OK):
+            raise Error(f"cannot write to {iso}")
+        out = work = iso
+    else:
+        stem = iso.with_suffix("") if iso.suffix.lower() == ".iso" else iso
+        out = args.output or stem.with_name(stem.name + "-unattended.iso")
+        if out.is_dir() or not out.parent.is_dir():
+            raise Error(f"not a usable output file: {out}")
+        out = out.resolve()
+        if out.exists():
+            if out.samefile(iso):
+                raise Error("output is the input ISO; use --in-place to change it directly")
+            if not args.force:
+                raise Error(f"{out} already exists (use --force to replace it)")
+        work = out.with_name(f"{out.name}.{os.getpid()}.part")
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, lambda n, _: sys.exit(128 + n))
+    backup = Backup(iso) if args.in_place else None
+    try:
+        with tempfile.TemporaryDirectory(prefix="iso-injector.") as tmp:
+            if is_windows(iso):
+                if not args.in_place:
+                    shutil.copyfile(iso, work)
+                count = inject_windows(work, answer)
+            else:
+                count = inject_xorriso(iso, work, answer, Path(tmp), args.in_place)
+        if not args.in_place:
+            os.replace(work, out)
+    except BaseException:
+        if backup:
+            backup.restore()
+            say(f"restored {iso} to its original state")
+        else:
+            work.unlink(missing_ok=True)
+        raise
+    say(f"verified: all {count} original entries and the boot records are intact")
+    say(f"done: {out}")
+    print(out)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Error, OSError) as problem:
+        say(f"error: {problem}")
+        sys.exit(1)
