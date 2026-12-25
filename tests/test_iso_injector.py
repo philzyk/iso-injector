@@ -148,6 +148,15 @@ class EsxiTest(unittest.TestCase):
              "-boot-info-table", "-eltorito-alt-boot", "-e", case("EFIBOOT.IMG"), "-no-emul-boot",
              "-o", str(iso), str(tree)],
             check=True, capture_output=True)
+        # VMware's ISO gives its UEFI boot image a load size of 1 block. xorriso always writes
+        # the full size, so set the value by hand, in the second entry of the boot catalog.
+        with open(iso, "r+b") as f:
+            f.seek(17 * 2048 + 71)
+            catalog = struct.unpack("<I", f.read(4))[0] * 2048
+            f.seek(catalog + 64)
+            assert f.read(2) == b"\x91\xef", "the UEFI section is not where the test expects it"
+            f.seek(catalog + 96 + 6)
+            f.write(struct.pack("<H", 1))
         return iso
 
     def inject(self, *args):
@@ -180,7 +189,7 @@ class EsxiTest(unittest.TestCase):
         # Both boot entries survive and point at the right files.
         self.assertEqual(
             [(b["platform"], b["bootable"], b["emulation"], b["load_sectors"], b["file"]) for b in after["boot"]],
-            [(0x00, True, 0, 4, "/ISOLINUX.BIN;1"), (0xEF, True, 0, before["boot"][1]["load_sectors"], "/EFIBOOT.IMG;1")])
+            [(0x00, True, 0, 4, "/ISOLINUX.BIN;1"), (0xEF, True, 0, 1, "/EFIBOOT.IMG;1")])
         self.assertEqual(before["boot"][1]["file"], "/EFIBOOT.IMG;1")
 
         # ISOLINUX.BIN is the same program, with its boot-info-table updated for the new position.

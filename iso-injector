@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 PROG = "iso-injector"
 BLOCK = 2048
 MENU_SECONDS = 5
@@ -350,9 +350,47 @@ def appended_efi_partition(iso, image):
         return number if f.read(len(image)) == image else None
 
 
+def load_sizes(path):
+    """Where each El Torito boot entry stores its load size, and that size: [(byte position, blocks)]."""
+    with open(path, "rb") as f:
+        f.seek(17 * BLOCK)
+        record = f.read(BLOCK)
+        if record[7:30] != b"EL TORITO SPECIFICATION":
+            return []
+        start = struct.unpack_from("<I", record, 71)[0] * BLOCK
+        f.seek(start)
+        catalog = f.read(BLOCK)
+    entries, pos = [32], 64  # the default entry, then sections of further entries
+    while pos + 32 <= len(catalog) and catalog[pos] in (0x90, 0x91):
+        count = struct.unpack_from("<H", catalog, pos + 2)[0]
+        last = catalog[pos] == 0x91
+        for _ in range(count):
+            pos += 32
+            entries.append(pos)
+            while pos + 64 <= len(catalog) and catalog[pos + 32] == 0x44:  # extension of this entry
+                pos += 32
+        pos += 32
+        if last:
+            break
+    return [(start + e + 6, struct.unpack_from("<H", catalog, e + 6)[0]) for e in entries if e + 32 <= len(catalog)]
+
+
+def keep_load_sizes(target, original):
+    """xorriso sets the load size of a UEFI boot image itself. Put back what the ISO came with."""
+    now = load_sizes(target)
+    if len(now) != len(original):
+        return
+    with open(target, "r+b") as f:
+        for (position, size), (_, wanted) in zip(now, original):
+            if size != wanted:
+                f.seek(position)
+                f.write(struct.pack("<H", wanted))
+
+
 def inject_xorriso(source, target, answer, tmp, in_place):
     need("xorriso")
     iso = Iso(source)
+    sizes = load_sizes(source)
     kind = next((k for k in FAMILIES if k.matches(iso)), None)
     if not kind:
         raise Error(f"{source} is not an installer this tool knows "
@@ -443,6 +481,7 @@ def inject_xorriso(source, target, answer, tmp, in_place):
     # style), so only a real failure stops it. The checks below look at what was written.
     xorriso("xorriso could not write the ISO", *device, *flavour, "-boot_image", "any", "replay", *extra,
             *(["-rm_r", *stale, "--"] if stale else []), *maps, fail_on="FAILURE")
+    keep_load_sizes(target, sizes)
 
     # Check the result before handing it over.
     result = Iso(target)

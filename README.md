@@ -23,9 +23,9 @@ The usual way is to extract the whole ISO, copy a file in, edit the boot menus a
 | openSUSE Leap 15, SLES 15 | AutoYaST | openSUSE Leap 15.6 |
 | openSUSE Leap 16, SLES 16 | Agama profile (JSON or Jsonnet) or AutoYaST | openSUSE Leap 16.1, Jsonnet profile |
 | Windows, Windows Server | autounattend.xml | Windows Server 2025 |
-| VMware ESXi | kickstart | not yet, only look-alike test ISOs |
+| VMware ESXi | kickstart | ESXi 8.0 U3m |
 
-"Tested by installing" means a virtual machine with an empty disk went from the finished ISO to a working system with no key pressed, under both BIOS and UEFI. The Linux ISOs were tested as a CD and as a USB stick. Other versions in the same row should work but have not been tried. All tests were on x86-64.
+"Tested by installing" means a virtual machine with an empty disk went from the finished ISO to a working system with no key pressed, under both BIOS and UEFI. The Linux ISOs were tested as a CD and as a USB stick, Windows and ESXi as a CD. Other versions in the same row should work but have not been tried. All tests were on x86-64.
 
 Not supported: live ISOs without an unattended installer, such as Fedora Workstation or Arch.
 
@@ -51,7 +51,7 @@ iso-injector [options] <iso> <answer file>
 
 The path of the finished ISO is printed on standard output; progress goes to standard error. Running it again on its own output replaces the answer file.
 
-[`examples/`](examples) has a small answer file for each installer to start from. Each one, except the ESXi example, was used for the tests above.
+[`examples/`](examples) has a small answer file for each installer to start from. Each one was used for the tests above.
 
 ## What changes in the ISO
 
@@ -69,7 +69,7 @@ Linux boot menus start by themselves after 5 seconds. Rescue entries are left al
 
 **The ISO installs every time it boots.** Start it once, from the firmware's boot menu, or put the disk before the ISO in the boot order: an empty disk falls through to the installer, and afterwards the installed system starts. If the ISO always comes first, the installation starts over after each reboot.
 
-**USB sticks.** Linux ISOs can be written to a stick as before (`dd`, Etcher). A stick is a disk too, so an answer file that says "use the first disk" may pick the stick; the Debian and openSUSE 15 examples show how to skip it. Windows ISOs still need a tool such as Rufus, as the original does; that path is untested.
+**USB sticks.** Linux ISOs can be written to a stick as before (`dd`, Etcher). A stick is a disk too, so an answer file that says "use the first disk" may pick the stick; the Debian and openSUSE 15 examples show how to skip it. Windows ISOs still need a tool such as Rufus, as the original does; that path is untested. ESXi reads the kickstart from a CD drive, real or virtual (`ks=cdrom:`), so a stick is not expected to work.
 
 ## Two ways to write
 
